@@ -1,0 +1,135 @@
+# ==================================================
+# 🤖 Intelligent User Feedback Analysis – AI + Evaluation
+# ==================================================
+
+!pip install pandas numpy tqdm torch transformers textblob scikit-learn
+
+import pandas as pd, numpy as np, re
+from tqdm import tqdm
+from datetime import datetime
+from textblob import TextBlob
+from transformers import pipeline
+from sklearn.metrics import classification_report, confusion_matrix
+import seaborn as sns, matplotlib.pyplot as plt
+
+# 1️⃣ Upload CSVs (feedback + expected classifications)
+from google.colab import files
+print("👉 Upload: app_store_reviews.csv, support_emails.csv, expected_classifications.csv")
+uploaded = files.upload()
+
+# 2️⃣ Load data
+app_reviews = pd.read_csv("app_store_reviews.csv")
+support_emails = pd.read_csv("support_emails.csv")
+expected = pd.read_csv("expected_classifications.csv")
+
+app_reviews.rename(columns={'review_id':'source_id','review_text':'text'}, inplace=True)
+support_emails.rename(columns={'email_id':'source_id','body':'text'}, inplace=True)
+app_reviews['source_type'] = 'AppStore'
+support_emails['source_type'] = 'Email'
+
+df = pd.concat([app_reviews[['source_id','source_type','text']],
+                support_emails[['source_id','source_type','text']]],
+                ignore_index=True)
+
+print(f"✅ Loaded {len(df)} feedback entries\n")
+
+# 3️⃣ Load AI classifier
+classifier = pipeline("text-classification",
+                      model="bhadresh-savani/distilbert-base-uncased-emotion",
+                      top_k=None)
+
+# 4️⃣ Category mapping
+def classify_ai(text):
+    preds = classifier(text[:512])[0]
+    label_scores = {p['label']: p['score'] for p in preds}
+    if 'anger' in label_scores and label_scores['anger'] > 0.4:
+        return 'Complaint'
+    elif 'fear' in label_scores and label_scores['fear'] > 0.4:
+        return 'Bug'
+    elif 'sadness' in label_scores and label_scores['sadness'] > 0.4:
+        return 'Bug'
+    elif 'joy' in label_scores and label_scores['joy'] > 0.4:
+        return 'Praise'
+    elif 'surprise' in label_scores and label_scores['surprise'] > 0.4:
+        return 'Feature Request'
+    else:
+        sentiment = TextBlob(text).sentiment.polarity
+        if sentiment > 0.3:
+            return 'Praise'
+        elif sentiment < -0.3:
+            return 'Complaint'
+        else:
+            return 'Feature Request'
+
+tqdm.pandas()
+df['category'] = df['text'].progress_apply(classify_ai)
+
+# 5️⃣ Priority + titles
+def assign_priority(cat):
+    return {'Bug':'High','Feature Request':'Medium',
+            'Praise':'Low','Complaint':'Medium','Spam':'Low'}.get(cat,'Low')
+
+def suggest_title(row):
+    return f"[{row['category']}] {row['text'][:60].replace('\n',' ')}"
+
+df['priority'] = df['category'].apply(assign_priority)
+df['suggested_title'] = df.apply(suggest_title, axis=1)
+
+# 6️⃣ Technical details extraction
+def extract_tech_details(text):
+    details=[]
+    if re.search(r'android|ios|iphone|samsung|pixel', text.lower()):
+        details.append('Platform info detected')
+    if 'step' in text.lower() or 'reproduce' in text.lower():
+        details.append('Reproduction steps mentioned')
+    if not details:
+        details.append('No explicit technical details found')
+    return '; '.join(details)
+
+df['technical_details'] = df['text'].apply(extract_tech_details)
+
+# 7️⃣ Generate tickets
+tickets = df[['source_id','source_type','category','priority',
+              'technical_details','suggested_title','text']].copy()
+tickets['ticket_id'] = ['TKT-' + str(i+1).zfill(4) for i in range(len(tickets))]
+tickets['timestamp'] = datetime.now().isoformat()
+tickets.to_csv("generated_tickets_ai_eval.csv", index=False)
+
+# 8️⃣ Basic metrics
+summary = tickets['category'].value_counts().reset_index()
+summary.columns = ['category','count']
+summary['percentage'] = (summary['count']/len(tickets)*100).round(2)
+summary.to_csv("metrics_ai_eval.csv", index=False)
+
+print("✅ Classification complete!\n", summary)
+
+# 9️⃣ Evaluation vs expected classifications
+# expected_classifications.csv → columns: source_id, source_type, category, ...
+merged = pd.merge(expected[['source_id','category']],
+                  tickets[['source_id','category']],
+                  on='source_id', how='inner',
+                  suffixes=('_expected','_predicted'))
+
+if len(merged) > 0:
+    print(f"\nEvaluating {len(merged)} matched items...\n")
+    y_true = merged['category_expected']
+    y_pred = merged['category_predicted']
+
+    print(classification_report(y_true, y_pred, digits=3))
+    cm = confusion_matrix(y_true, y_pred, labels=sorted(set(y_true) | set(y_pred)))
+
+    plt.figure(figsize=(6,4))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                xticklabels=sorted(set(y_true)|set(y_pred)),
+                yticklabels=sorted(set(y_true)|set(y_pred)))
+    plt.xlabel("Predicted")
+    plt.ylabel("Expected")
+    plt.title("Confusion Matrix – Feedback Classification")
+    plt.show()
+else:
+    print("⚠️ No overlapping IDs between expected_classifications.csv and feedback files.")
+
+# 🔟 Download results
+from google.colab import files
+files.download("generated_tickets_ai_eval.csv")
+files.download("metrics_ai_eval.csv")
